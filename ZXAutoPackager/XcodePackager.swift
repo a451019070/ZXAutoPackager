@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 final class BuildCancellationController: @unchecked Sendable {
     private let lock = NSLock()
@@ -45,6 +46,25 @@ final class BuildCancellationController: @unchecked Sendable {
 private struct CommandResult {
     let status: Int32
     let output: String
+    let standardOutput: String
+    let standardError: String
+}
+
+private final class OutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        storage.append(chunk)
+        lock.unlock()
+    }
+
+    func value() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: storage, as: UTF8.self)
+    }
 }
 
 nonisolated struct XcodeBuildVersion: Sendable, Equatable {
@@ -53,9 +73,102 @@ nonisolated struct XcodeBuildVersion: Sendable, Equatable {
 }
 
 nonisolated enum XcodePackager {
-    private struct BuildSettingsEntry: Decodable {
-        let target: String?
-        let buildSettings: [String: String]
+    private static func jsonFragmentEnd(from start: String.Index, in output: String) -> String.Index? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = start
+
+        while index < output.endIndex {
+            let character = output[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+            } else {
+                switch character {
+                case "\"":
+                    inString = true
+                case "[", "{":
+                    depth += 1
+                case "]", "}":
+                    depth -= 1
+                    if depth == 0 { return output.index(after: index) }
+                default:
+                    break
+                }
+            }
+            index = output.index(after: index)
+        }
+        return nil
+    }
+
+    private static func jsonObject(from output: String) throws -> Any {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let data = trimmed.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) {
+            return root
+        }
+
+        var searchStart = output.startIndex
+        while searchStart < output.endIndex {
+            let tail = output[searchStart...]
+            let lineEnd = tail.firstIndex(of: "\n") ?? tail.endIndex
+            let line = String(output[searchStart..<lineEnd])
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix("[") || trimmedLine.hasPrefix("{") {
+                let leadingCount = line.count - trimmedLine.count
+                let jsonStart = output.index(searchStart, offsetBy: leadingCount)
+                if let jsonEnd = jsonFragmentEnd(from: jsonStart, in: output),
+                   let data = String(output[jsonStart..<jsonEnd]).data(using: .utf8),
+                   let root = try? JSONSerialization.jsonObject(with: data) {
+                    return root
+                }
+                if let data = String(output[jsonStart...]).data(using: .utf8),
+                   let root = try? JSONSerialization.jsonObject(with: data) {
+                    return root
+                }
+            }
+            if lineEnd == tail.endIndex { break }
+            searchStart = output.index(after: lineEnd)
+        }
+
+        throw PackageError.invalidInput("无法解析 Xcode JSON 输出：\(outputPreview(output))")
+    }
+
+    private static func jsonArray(from output: String) throws -> [[String: Any]] {
+        let root = try jsonObject(from: output)
+        guard let entries = root as? [[String: Any]] else {
+            throw PackageError.invalidInput("Xcode JSON 输出格式不符合预期：\(outputPreview(output))")
+        }
+        return entries
+    }
+
+    private static func buildSettings(in entry: [String: Any]) -> [String: Any] {
+        entry["buildSettings"] as? [String: Any] ?? [:]
+    }
+
+    private static func stringSetting(_ value: Any?) -> String? {
+        guard let value = value else { return nil }
+        if let text = value as? String { return text }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "YES" : "NO"
+            }
+            return number.stringValue
+        }
+        return nil
+    }
+
+    private static func outputPreview(_ output: String) -> String {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 400 else { return trimmed }
+        return String(trimmed.prefix(400)) + "…"
     }
 
     static func listSchemes(containerPath: String) throws -> [String] {
@@ -70,19 +183,15 @@ nonisolated enum XcodePackager {
         guard result.status == 0 else {
             throw PackageError.commandFailed(result.status, result.output)
         }
-        return try parseSchemes(from: result.output)
+        return try parseSchemes(from: result.standardOutput)
     }
 
     static func parseSchemes(from output: String) throws -> [String] {
-        guard let start = output.firstIndex(of: "{"),
-              let end = output.lastIndex(of: "}"), start <= end else {
-            throw PackageError.invalidInput("无法解析 Xcode Scheme 列表。")
-        }
-        let data = Data(output[start...end].utf8)
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let container = (root["workspace"] ?? root["project"]) as? [String: Any],
+        let root = try jsonObject(from: output)
+        guard let rootObject = root as? [String: Any],
+              let container = (rootObject["workspace"] ?? rootObject["project"]) as? [String: Any],
               let schemes = container["schemes"] as? [String] else {
-            throw PackageError.invalidInput("无法解析 Xcode Scheme 列表。")
+            throw PackageError.invalidInput("无法解析 Xcode Scheme 列表：\(outputPreview(output))")
         }
         return schemes
     }
@@ -122,42 +231,32 @@ nonisolated enum XcodePackager {
             throw PackageError.commandFailed(result.status, result.output)
         }
 
-        return try parseBuildVersion(from: result.output, scheme: scheme)
+        return try parseBuildVersion(from: result.standardOutput, scheme: scheme)
     }
 
     static func parseBuildVersion(from output: String, scheme: String) throws -> XcodeBuildVersion {
-        guard let start = output.firstIndex(of: "["),
-              let end = output.lastIndex(of: "]"),
-              start <= end else {
-            throw PackageError.invalidInput("无法解析 Xcode 构建设置。")
-        }
-
-        let json = String(output[start...end])
-        let entries: [BuildSettingsEntry]
-        do {
-            entries = try JSONDecoder().decode([BuildSettingsEntry].self, from: Data(json.utf8))
-        } catch {
-            throw PackageError.invalidInput("无法解析 Xcode 构建设置：\(error.localizedDescription)")
-        }
-
-        let applicationEntries = entries.filter {
-            $0.buildSettings["PRODUCT_TYPE"] == "com.apple.product-type.application" ||
-                $0.buildSettings["WRAPPER_EXTENSION"] == "app"
+        let entries = try jsonArray(from: output)
+        let applicationEntries = entries.filter { entry in
+            let settings = buildSettings(in: entry)
+            return stringSetting(settings["PRODUCT_TYPE"]) == "com.apple.product-type.application" ||
+                stringSetting(settings["WRAPPER_EXTENSION"]) == "app"
         }
         let candidates = applicationEntries.isEmpty ? entries : applicationEntries
-        let selected = candidates.first {
-            $0.target == scheme ||
-                $0.buildSettings["TARGET_NAME"] == scheme ||
-                $0.buildSettings["PRODUCT_NAME"] == scheme
+        let selected = candidates.first { entry in
+            let settings = buildSettings(in: entry)
+            return (entry["target"] as? String) == scheme ||
+                stringSetting(settings["TARGET_NAME"]) == scheme ||
+                stringSetting(settings["PRODUCT_NAME"]) == scheme
         } ?? candidates.first
 
-        guard let settings = selected?.buildSettings else {
+        guard let selected = selected else {
             throw PackageError.invalidInput("所选 Scheme 没有可用的 Xcode 构建设置。")
         }
 
-        let version = settings["MARKETING_VERSION"]?
+        let settings = buildSettings(in: selected)
+        let version = stringSetting(settings["MARKETING_VERSION"])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let build = settings["CURRENT_PROJECT_VERSION"]?
+        let build = stringSetting(settings["CURRENT_PROJECT_VERSION"])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !version.isEmpty || !build.isEmpty else {
             throw PackageError.invalidInput(
@@ -356,17 +455,15 @@ nonisolated enum XcodePackager {
         )
         guard !cancellation.isCancelled else { throw PackageError.cancelled }
         guard result.status == 0 else { throw PackageError.commandFailed(result.status, result.output) }
-        let bundleID = try manualSigningBundleID(from: result.output)
+        let bundleID = try manualSigningBundleID(from: result.standardOutput)
         try profile.validate(bundleID: bundleID)
-        guard let start = result.output.firstIndex(of: "["),
-              let end = result.output.lastIndex(of: "]"),
-              let entries = try JSONSerialization.jsonObject(with: Data(result.output[start...end].utf8)) as? [[String: Any]],
-              let app = entries.first(where: {
-                  ($0["buildSettings"] as? [String: String])?["PRODUCT_TYPE"] == "com.apple.product-type.application"
-              }),
-              let settings = app["buildSettings"] as? [String: String],
+        let entries = try jsonArray(from: result.standardOutput)
+        guard let app = entries.first(where: {
+            stringSetting(buildSettings(in: $0)["PRODUCT_TYPE"]) == "com.apple.product-type.application"
+        }),
               let targetName = app["target"] as? String,
-              let projectPath = settings["PROJECT_FILE_PATH"] else {
+              let projectPath = stringSetting(buildSettings(in: app)["PROJECT_FILE_PATH"]),
+              !projectPath.isEmpty else {
             throw PackageError.invalidInput("无法定位 App 目标的 Xcode 工程。")
         }
         let projectURL = URL(fileURLWithPath: projectPath, isDirectory: true).standardizedFileURL
@@ -389,17 +486,17 @@ nonisolated enum XcodePackager {
     }
 
     static func validateEffectiveManualSigning(from output: String, profile: ManualSigningProfile) throws {
-        guard let start = output.firstIndex(of: "["), let end = output.lastIndex(of: "]"),
-              let entries = try JSONSerialization.jsonObject(with: Data(output[start...end].utf8)) as? [[String: Any]],
-              let app = entries.first(where: {
-                  ($0["buildSettings"] as? [String: String])?["PRODUCT_TYPE"] == "com.apple.product-type.application"
-              }), let settings = app["buildSettings"] as? [String: String] else {
+        let entries = try jsonArray(from: output)
+        guard let app = entries.first(where: {
+            stringSetting(buildSettings(in: $0)["PRODUCT_TYPE"]) == "com.apple.product-type.application"
+        }) else {
             throw PackageError.invalidInput("无法核对 App 目标的有效签名设置。")
         }
-        let specifier = settings["PROVISIONING_PROFILE_SPECIFIER"] ?? ""
-        let legacyProfile = settings["PROVISIONING_PROFILE"] ?? ""
-        guard settings["CODE_SIGN_STYLE"] == "Manual",
-              settings["DEVELOPMENT_TEAM"] == profile.teamID,
+        let settings = buildSettings(in: app)
+        let specifier = stringSetting(settings["PROVISIONING_PROFILE_SPECIFIER"]) ?? ""
+        let legacyProfile = stringSetting(settings["PROVISIONING_PROFILE"]) ?? ""
+        guard stringSetting(settings["CODE_SIGN_STYLE"]) == "Manual",
+              stringSetting(settings["DEVELOPMENT_TEAM"]) == profile.teamID,
               specifier.caseInsensitiveCompare(profile.uuid) == .orderedSame,
               legacyProfile.isEmpty || legacyProfile.caseInsensitiveCompare(profile.uuid) == .orderedSame else {
             throw PackageError.invalidInput(
@@ -476,27 +573,21 @@ nonisolated enum XcodePackager {
         )
         guard !cancellation.isCancelled else { throw PackageError.cancelled }
         guard result.status == 0 else { throw PackageError.commandFailed(result.status, result.output) }
-        return try manualSigningBundleID(from: result.output)
+        return try manualSigningBundleID(from: result.standardOutput)
     }
 
     static func manualSigningBundleID(from output: String) throws -> String {
-        guard let start = output.firstIndex(of: "["),
-              let end = output.lastIndex(of: "]"),
-              let entries = try JSONSerialization.jsonObject(with: Data(output[start...end].utf8)) as? [[String: Any]] else {
-            throw PackageError.invalidInput("无法读取工程签名构建设置。")
-        }
+        let entries = try jsonArray(from: output)
         let applications = entries.filter { entry in
-            let settings = entry["buildSettings"] as? [String: String] ?? [:]
-            return settings["PRODUCT_TYPE"] == "com.apple.product-type.application"
+            stringSetting(buildSettings(in: entry)["PRODUCT_TYPE"]) == "com.apple.product-type.application"
         }
         guard applications.count == 1,
-              let settings = applications[0]["buildSettings"] as? [String: String],
-              let bundleID = settings["PRODUCT_BUNDLE_IDENTIFIER"], !bundleID.isEmpty else {
+              let bundleID = stringSetting(buildSettings(in: applications[0])["PRODUCT_BUNDLE_IDENTIFIER"]),
+              !bundleID.isEmpty else {
             throw PackageError.invalidInput("无法确认唯一的 iOS App Bundle ID；手动签名需要为每个应用目标单独配置描述文件。")
         }
         let signedTargets = entries.filter { entry in
-            let settings = entry["buildSettings"] as? [String: String] ?? [:]
-            return settings["PRODUCT_TYPE"] == "com.apple.product-type.app-extension"
+            stringSetting(buildSettings(in: entry)["PRODUCT_TYPE"]) == "com.apple.product-type.app-extension"
         }
         guard signedTargets.isEmpty else {
             throw PackageError.invalidInput("当前手动签名仅支持单个 App；含 Extension 的工程需要为各目标分别配置描述文件。")
@@ -524,30 +615,50 @@ nonisolated enum XcodePackager {
         onOutput: (@Sendable (String) -> Void)? = nil
     ) throws -> CommandResult {
         let process = Process()
-        let outputPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = FileManager.default.temporaryDirectory
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
 
         try process.run()
         cancellation?.register(process)
         defer { cancellation?.clear(process) }
 
-        var outputData = Data()
-        let handle = outputPipe.fileHandleForReading
-        while true {
-            let data = handle.availableData
-            guard !data.isEmpty else { break }
-            outputData.append(data)
-            onOutput?(String(decoding: data, as: UTF8.self))
+        let stdoutBuffer = OutputBuffer()
+        let stderrBuffer = OutputBuffer()
+        let combinedBuffer = OutputBuffer()
+        let callbackQueue = DispatchQueue(label: "ZXAutoPackager.CommandOutput")
+        let readers = DispatchGroup()
+
+        func drain(_ handle: FileHandle, into buffer: OutputBuffer) {
+            readers.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { readers.leave() }
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    buffer.append(chunk)
+                    combinedBuffer.append(chunk)
+                    callbackQueue.sync {
+                        onOutput?(String(decoding: chunk, as: UTF8.self))
+                    }
+                }
+            }
         }
+
+        drain(stdoutPipe.fileHandleForReading, into: stdoutBuffer)
+        drain(stderrPipe.fileHandleForReading, into: stderrBuffer)
+        readers.wait()
         process.waitUntilExit()
 
         return CommandResult(
             status: process.terminationStatus,
-            output: String(decoding: outputData, as: UTF8.self)
+            output: combinedBuffer.value(),
+            standardOutput: stdoutBuffer.value(),
+            standardError: stderrBuffer.value()
         )
     }
 

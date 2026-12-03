@@ -68,6 +68,35 @@ struct ZXAutoPackagerTests {
         #expect(version.currentProjectVersion == "42")
     }
 
+    @Test func parsesXcodeBuildVersionWhenBuildNumberIsNumericAndStderrHasBrackets() throws {
+        let output = """
+        2026-12-03 16:00:00.000 xcodebuild[1234:5678] [MT] DVTSDK: warning
+        [
+          {
+            "target": "MyAppTests",
+            "buildSettings": {
+              "PRODUCT_TYPE": "com.apple.product-type.bundle.unit-test",
+              "MARKETING_VERSION": "9.9",
+              "CURRENT_PROJECT_VERSION": 999
+            }
+          },
+          {
+            "target": "MyApp",
+            "buildSettings": {
+              "PRODUCT_TYPE": "com.apple.product-type.application",
+              "MARKETING_VERSION": "1.0",
+              "CURRENT_PROJECT_VERSION": 1
+            }
+          }
+        ]
+        """
+
+        let version = try XcodePackager.parseBuildVersion(from: output, scheme: "MyApp")
+
+        #expect(version.marketingVersion == "1.0")
+        #expect(version.currentProjectVersion == "1")
+    }
+
     @Test func manualSigningRejectsExtensionAndUsesAppBundleID() throws {
         let app = #"{"target":"App","buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","PRODUCT_BUNDLE_IDENTIFIER":"com.example.app"}}"#
         let extensionTarget = #"{"target":"Share","buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.app-extension","PRODUCT_BUNDLE_IDENTIFIER":"com.example.app.share"}}"#
@@ -75,6 +104,16 @@ struct ZXAutoPackagerTests {
         #expect(throws: PackageError.self) {
             try XcodePackager.manualSigningBundleID(from: "[\(app),\(extensionTarget)]")
         }
+    }
+
+    @Test func manualSigningBundleIDIgnoresBracketedWarnings() throws {
+        let app = #"{"target":"App","buildSettings":{"PRODUCT_TYPE":"com.apple.product-type.application","PRODUCT_BUNDLE_IDENTIFIER":"com.example.app","CURRENT_PROJECT_VERSION":1}}"#
+        let output = """
+        2026-12-03 16:00:00.000 xcodebuild[1234:5678] [MT] warning
+        [\(app)]
+        """
+
+        #expect(try XcodePackager.manualSigningBundleID(from: output) == "com.example.app")
     }
 
     @Test func manualSigningChangesOnlyAppTargetConfiguration() throws {
@@ -144,6 +183,26 @@ struct ZXAutoPackagerTests {
         #expect(throws: PackageError.self) {
             try XcodePackager.validateEffectiveManualSigning(from: overridden, profile: profile)
         }
+    }
+
+    @Test func validateEffectiveManualSigningIgnoresBracketedWarnings() throws {
+        let profile = ManualSigningProfile(uuid: "SELECTED-UUID", name: "Selected", teamID: "TEAM",
+                                           appIdentifier: "TEAM.com.example.app", expiration: .distantFuture,
+                                           exportMethod: "debugging", certificateHash: "ABC")
+        let settings: [String: Any] = [
+            "PRODUCT_TYPE": "com.apple.product-type.application",
+            "CODE_SIGN_STYLE": "Manual",
+            "DEVELOPMENT_TEAM": "TEAM",
+            "PROVISIONING_PROFILE_SPECIFIER": "selected-uuid",
+            "PROVISIONING_PROFILE": "SELECTED-UUID"
+        ]
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: [["buildSettings": settings]]), as: UTF8.self)
+        let output = """
+        2026-12-03 16:00:00.000 xcodebuild[1234:5678] [MT] warning
+        \(json)
+        """
+
+        try XcodePackager.validateEffectiveManualSigning(from: output, profile: profile)
     }
 
     @Test func reportsActualArchivedSigningMismatch() throws {
