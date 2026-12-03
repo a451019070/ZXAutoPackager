@@ -97,7 +97,10 @@ struct SymbolUploadView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "jar") ?? .data]
-        if panel.runModal() == .OK, let url = panel.url { toolPath = url.path }
+        OpenPanelPresenter.present(panel) { url in
+            guard let url else { return }
+            self.toolPath = url.path
+        }
     }
 
     private func chooseSymbols() {
@@ -107,7 +110,10 @@ struct SymbolUploadView: View {
         panel.treatsFilePackagesAsDirectories = true
         panel.allowsMultipleSelection = false
         panel.message = "选择 .dSYM 或包含多个 .dSYM 的目录"
-        if panel.runModal() == .OK, let url = panel.url { symbolPath = url.path }
+        OpenPanelPresenter.present(panel) { url in
+            guard let url else { return }
+            self.symbolPath = url.path
+        }
     }
 
     private func startUpload() {

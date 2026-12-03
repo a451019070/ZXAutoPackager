@@ -38,6 +38,29 @@ private final class ScopedDirectoryAccess: @unchecked Sendable {
     }
 }
 
+@MainActor
+enum OpenPanelPresenter {
+    private static var isPresenting = false
+
+    static func present(_ panel: NSOpenPanel, completion: @escaping (URL?) -> Void) {
+        guard !isPresenting else {
+            completion(nil)
+            return
+        }
+        isPresenting = true
+        NSApp.activate(ignoringOtherApps: true)
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            isPresenting = false
+            completion(response == .OK ? panel.url : nil)
+        }
+        if let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+    }
+}
+
 enum PackagePlatform: String, CaseIterable, Identifiable, Sendable {
     case iOS = "iOS"
     case macOS = "macOS"
@@ -1080,10 +1103,12 @@ final class PackagerViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.directoryURL = safePickerDirectory(preferredPath: containerPath)
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        saveBookmark(for: url, key: Keys.projectBookmark)
-        recordDirectory(url.path, isProject: true)
-        applyProjectPath(url.path)
+        OpenPanelPresenter.present(panel) { [weak self] url in
+            guard let self, let url else { return }
+            saveBookmark(for: url, key: Keys.projectBookmark)
+            recordDirectory(url.path, isProject: true)
+            applyProjectPath(url.path)
+        }
     }
 
     func selectProjectFromHistory(_ path: String) {
@@ -1130,11 +1155,13 @@ final class PackagerViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.directoryURL = safePickerDirectory(preferredPath: outputDirectory)
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        saveBookmark(for: url, key: Keys.outputBookmark)
-        recordDirectory(url.path, isProject: false)
-        setOutputDirectory(url.path)
-        statusMessage = "导出目录已选择"
+        OpenPanelPresenter.present(panel) { [weak self] url in
+            guard let self, let url else { return }
+            saveBookmark(for: url, key: Keys.outputBookmark)
+            recordDirectory(url.path, isProject: false)
+            setOutputDirectory(url.path)
+            statusMessage = "导出目录已选择"
+        }
     }
 
     func selectOutputFromHistory(_ path: String) {
@@ -1239,28 +1266,29 @@ final class PackagerViewModel: ObservableObject {
         panel.allowedContentTypes = [UTType(filenameExtension: "mobileprovision") ?? .data]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let data = try Data(contentsOf: url)
-            let profile = try ManualSigningProfile.read(data)
-            guard let bundleID = signingProfileBundleID else {
-                throw PackageError.invalidInput("请先选择工程和 Scheme，并刷新列表以核对 Bundle ID。")
+        OpenPanelPresenter.present(panel) { [weak self] selectedURL in
+            guard let self, let url = selectedURL else { return }
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let profile = try ManualSigningProfile.read(data)
+                guard let bundleID = signingProfileBundleID else {
+                    throw PackageError.invalidInput("请先选择工程和 Scheme，并刷新列表以核对 Bundle ID。")
+                }
+                try profile.validate(bundleID: bundleID)
+                let destination = ManualSigningProfile.installedURL(for: profile.uuid)
+                try FileManager.default.createDirectory(
+                    at: destination.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try data.write(to: destination, options: .atomic)
+                provisioningProfileName = profile.name
+                signingProfileUUID = profile.uuid
+                signingImportMessage = "已选用 \(profile.name)；后续 iOS 打包将使用手动签名。"
+                refreshSigningProfiles()
+            } catch {
+                signingImportMessage = error.localizedDescription
             }
-            try profile.validate(bundleID: bundleID)
-            let destination = ManualSigningProfile.installedURL(for: profile.uuid)
-            try FileManager.default.createDirectory(
-                at: destination.deletingLastPathComponent(), withIntermediateDirectories: true
-            )
-            try data.write(to: destination, options: .atomic)
-            provisioningProfileName = profile.name
-            signingProfileUUID = profile.uuid
-            signingImportMessage = "已选用 \(profile.name)；后续 iOS 打包将使用手动签名。"
-            refreshSigningProfiles()
-        } catch {
-            signingImportMessage = error.localizedDescription
         }
     }
 
